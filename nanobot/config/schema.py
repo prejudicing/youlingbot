@@ -317,6 +317,13 @@ class ExecToolConfig(Base):
     path_append: str = ""
 
 
+class CommentsRAGConfig(Base):
+    """Configuration for local comments RAG."""
+
+    enabled: bool = True
+    data_dir: str = "comments_data"
+
+
 class MCPServerConfig(Base):
     """MCP server connection configuration (stdio or HTTP)."""
 
@@ -334,6 +341,7 @@ class ToolsConfig(Base):
 
     web: WebToolsConfig = Field(default_factory=WebToolsConfig)
     exec: ExecToolConfig = Field(default_factory=ExecToolConfig)
+    comments_rag: CommentsRAGConfig = Field(default_factory=CommentsRAGConfig)
     restrict_to_workspace: bool = False  # If true, restrict all tool access to workspace directory
     mcp_servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
 
