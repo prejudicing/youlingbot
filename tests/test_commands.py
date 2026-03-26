@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from typer.testing import CliRunner
 
-from nanobot.cli.commands import app
+from nanobot.cli.commands import _get_bridge_port, app
 from nanobot.config.schema import Config
 from nanobot.providers.litellm_provider import LiteLLMProvider
 from nanobot.providers.openai_codex_provider import _strip_model_prefix
@@ -356,3 +356,42 @@ def test_gateway_uses_config_directory_for_cron_store(monkeypatch, tmp_path: Pat
 
     assert isinstance(result.exception, _StopGateway)
     assert seen["cron_store"] == config_file.parent / "cron" / "jobs.json"
+
+def test_get_bridge_port_uses_configured_port_and_defaults() -> None:
+    assert _get_bridge_port("ws://127.0.0.1:3015") == 3015
+    assert _get_bridge_port("ws://localhost/bridge") == 3001
+    assert _get_bridge_port("not-a-url") == 3001
+
+
+def test_channels_login_passes_bridge_port_and_auth_dir(monkeypatch, tmp_path: Path) -> None:
+    config = Config()
+    config.channels.whatsapp.bridge_url = "ws://127.0.0.1:3015/ws"
+    config.channels.whatsapp.bridge_token = "shared-secret"
+
+    bridge_dir = tmp_path / "bridge"
+    auth_dir = tmp_path / "runtime" / "whatsapp-auth"
+    seen: dict[str, object] = {}
+
+    monkeypatch.setattr("nanobot.config.loader.load_config", lambda: config)
+    monkeypatch.setattr("nanobot.cli.commands._get_bridge_dir", lambda: bridge_dir)
+    monkeypatch.setattr("nanobot.config.paths.get_runtime_subdir", lambda _name: auth_dir)
+
+    def fake_run(cmd, cwd, check, env):
+        seen["cmd"] = cmd
+        seen["cwd"] = cwd
+        seen["check"] = check
+        seen["env"] = env
+        return MagicMock()
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    result = runner.invoke(app, ["channels", "login"])
+
+    assert result.exit_code == 0
+    assert seen["cmd"] == ["npm", "start"]
+    assert seen["cwd"] == bridge_dir
+    assert seen["check"] is True
+    assert seen["env"]["BRIDGE_PORT"] == "3015"
+    assert seen["env"]["BRIDGE_TOKEN"] == "shared-secret"
+    assert seen["env"]["AUTH_DIR"] == str(auth_dir)
+

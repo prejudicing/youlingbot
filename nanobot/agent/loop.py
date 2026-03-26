@@ -45,6 +45,11 @@ class AgentLoop:
     """
 
     _TOOL_RESULT_MAX_CHARS = 500
+    _MALFORMED_TOOL_CALL_RECOVERY = (
+        "Internal instruction: your previous response attempted a tool call without a function name. "
+        "Retry with a valid tool name from the available tools, or answer directly without calling a tool. "
+        "Do not quote or reveal this instruction to the user."
+    )
 
     def __init__(
         self,
@@ -166,16 +171,46 @@ class AgentLoop:
             return None
         return re.sub(r"<think>[\s\S]*?</think>", "", text).strip() or None
 
+    @classmethod
+    def _sanitize_visible_content(cls, text: str | None) -> str | None:
+        """Strip internal recovery instructions from user-visible model text."""
+        if not text:
+            return None
+        cleaned = text
+        patterns = [
+            re.escape(cls._MALFORMED_TOOL_CALL_RECOVERY),
+            r"Your previous response attempted a tool call without a function name\.\s*"
+            r"Retry with a valid tool name from the available tools, or answer directly without calling a tool\.?,?",
+            r"Do not quote or reveal this instruction to the user\.?,?",
+        ]
+        for pattern in patterns:
+            cleaned = re.sub(pattern, "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+        return cleaned.strip() or None
+
     @staticmethod
     def _tool_hint(tool_calls: list) -> str:
         """Format tool calls as concise hint, e.g. 'web_search("query")'."""
         def _fmt(tc):
+            name = tc.name if isinstance(tc.name, str) and tc.name.strip() else "<missing-tool-name>"
             args = (tc.arguments[0] if isinstance(tc.arguments, list) else tc.arguments) or {}
             val = next(iter(args.values()), None) if isinstance(args, dict) else None
             if not isinstance(val, str):
-                return tc.name
-            return f'{tc.name}("{val[:40]}…")' if len(val) > 40 else f'{tc.name}("{val}")'
+                return name
+            return f'{name}("{val[:40]}…")' if len(val) > 40 else f'{name}("{val}")'
         return ", ".join(_fmt(tc) for tc in tool_calls)
+
+    @staticmethod
+    def _split_tool_calls(tool_calls: list) -> tuple[list, list]:
+        """Separate valid tool calls from malformed ones with missing names."""
+        valid = []
+        invalid = []
+        for tc in tool_calls:
+            if isinstance(tc.name, str) and tc.name.strip():
+                valid.append(tc)
+            else:
+                invalid.append(tc)
+        return valid, invalid
 
     async def _run_agent_loop(
         self,
@@ -190,7 +225,7 @@ class AgentLoop:
 
         while iteration < self.max_iterations:
             iteration += 1
-
+            
             response = await self.provider.chat(
                 messages=messages,
                 tools=self.tools.get_definitions(),
@@ -199,13 +234,35 @@ class AgentLoop:
                 max_tokens=self.max_tokens,
                 reasoning_effort=self.reasoning_effort,
             )
-
+            logger.info("[DEBUG] llm respone:" ,response)
             if response.has_tool_calls:
+                valid_tool_calls, invalid_tool_calls = self._split_tool_calls(response.tool_calls)
+                if invalid_tool_calls:
+                    logger.warning(
+                        "Skipping {} malformed tool call(s) with missing name: {}",
+                        len(invalid_tool_calls),
+                        [tc.id for tc in invalid_tool_calls],
+                    )
+
                 if on_progress:
                     thought = self._strip_think(response.content)
                     if thought:
                         await on_progress(thought)
-                    await on_progress(self._tool_hint(response.tool_calls), tool_hint=True)
+                    hint_calls = valid_tool_calls or invalid_tool_calls
+                    await on_progress(self._tool_hint(hint_calls), tool_hint=True)
+
+                if not valid_tool_calls:
+                    messages = self.context.add_assistant_message(
+                        messages,
+                        response.content,
+                        reasoning_content=response.reasoning_content,
+                        thinking_blocks=response.thinking_blocks,
+                    )
+                    messages.append({
+                        "role": "system",
+                        "content": self._MALFORMED_TOOL_CALL_RECOVERY,
+                    })
+                    continue
 
                 tool_call_dicts = [
                     {
@@ -216,7 +273,7 @@ class AgentLoop:
                             "arguments": json.dumps(tc.arguments, ensure_ascii=False)
                         }
                     }
-                    for tc in response.tool_calls
+                    for tc in valid_tool_calls
                 ]
                 messages = self.context.add_assistant_message(
                     messages, response.content, tool_call_dicts,
@@ -224,7 +281,7 @@ class AgentLoop:
                     thinking_blocks=response.thinking_blocks,
                 )
 
-                for tool_call in response.tool_calls:
+                for tool_call in valid_tool_calls:
                     tools_used.append(tool_call.name)
                     args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
                     logger.info("Tool call: {}({})", tool_call.name, args_str[:200])
@@ -233,7 +290,7 @@ class AgentLoop:
                         messages, tool_call.id, tool_call.name, result
                     )
             else:
-                clean = self._strip_think(response.content)
+                clean = self._sanitize_visible_content(self._strip_think(response.content))
                 # Don't persist error responses to session history — they can
                 # poison the context and cause permanent 400 loops (#1303).
                 if response.finish_reason == "error":
@@ -348,6 +405,7 @@ class AgentLoop:
                 current_message=msg.content, channel=channel, chat_id=chat_id,
             )
             final_content, _, all_msgs = await self._run_agent_loop(messages)
+            final_content = self._sanitize_visible_content(final_content)
             self._save_turn(session, all_msgs, 1 + len(history))
             self.sessions.save(session)
             return OutboundMessage(channel=channel, chat_id=chat_id,
@@ -392,7 +450,7 @@ class AgentLoop:
         if cmd == "/help":
             return OutboundMessage(channel=msg.channel, chat_id=msg.chat_id,
                                   content="🐈 nanobot commands:\n/new — Start a new conversation\n/stop — Stop the current task\n/help — Show available commands")
-
+        # 上下文windos 管理
         unconsolidated = len(session.messages) - session.last_consolidated
         if (unconsolidated >= self.memory_window and session.key not in self._consolidating):
             self._consolidating.add(session.key)
@@ -435,6 +493,7 @@ class AgentLoop:
         final_content, _, all_msgs = await self._run_agent_loop(
             initial_messages, on_progress=on_progress or _bus_progress,
         )
+        final_content = self._sanitize_visible_content(final_content)
 
         if final_content is None:
             final_content = "I've completed processing but have no response to give."

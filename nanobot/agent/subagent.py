@@ -133,6 +133,37 @@ class SubagentManager:
                 )
 
                 if response.has_tool_calls:
+                    valid_tool_calls = [
+                        tc for tc in response.tool_calls
+                        if isinstance(tc.name, str) and tc.name.strip()
+                    ]
+                    invalid_tool_calls = [
+                        tc for tc in response.tool_calls
+                        if tc not in valid_tool_calls
+                    ]
+                    if invalid_tool_calls:
+                        logger.warning(
+                            "Subagent [{}] skipping {} malformed tool call(s) with missing name: {}",
+                            task_id,
+                            len(invalid_tool_calls),
+                            [tc.id for tc in invalid_tool_calls],
+                        )
+
+                    if not valid_tool_calls:
+                        messages.append({
+                            "role": "assistant",
+                            "content": response.content or "",
+                        })
+                        messages.append({
+                            "role": "system",
+                            "content": (
+                                "Your previous response attempted a tool call without a function name. "
+                                "Retry with a valid tool name from the available tools, or answer directly "
+                                "without calling a tool."
+                            ),
+                        })
+                        continue
+
                     # Add assistant message with tool calls
                     tool_call_dicts = [
                         {
@@ -143,7 +174,7 @@ class SubagentManager:
                                 "arguments": json.dumps(tc.arguments, ensure_ascii=False),
                             },
                         }
-                        for tc in response.tool_calls
+                        for tc in valid_tool_calls
                     ]
                     messages.append({
                         "role": "assistant",
@@ -152,7 +183,7 @@ class SubagentManager:
                     })
 
                     # Execute tools
-                    for tool_call in response.tool_calls:
+                    for tool_call in valid_tool_calls:
                         args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
                         logger.debug("Subagent [{}] executing: {} with arguments: {}", task_id, tool_call.name, args_str)
                         result = await tools.execute(tool_call.name, tool_call.arguments)

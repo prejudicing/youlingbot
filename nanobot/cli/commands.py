@@ -6,6 +6,7 @@ import select
 import signal
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 # Force UTF-8 encoding for Windows console
 if sys.platform == "win32":
@@ -819,6 +820,15 @@ def _get_bridge_dir() -> Path:
     return user_bridge
 
 
+def _get_bridge_port(bridge_url: str) -> int:
+    """Resolve the bridge port from config, defaulting to the local bridge port."""
+    try:
+        port = urlparse(bridge_url).port
+    except ValueError:
+        port = None
+    return port or 3001
+
+
 @channels_app.command("login")
 def channels_login():
     """Link device via QR code."""
@@ -836,6 +846,7 @@ def channels_login():
     env = {**os.environ}
     if config.channels.whatsapp.bridge_token:
         env["BRIDGE_TOKEN"] = config.channels.whatsapp.bridge_token
+    env["BRIDGE_PORT"] = str(_get_bridge_port(config.channels.whatsapp.bridge_url))
     env["AUTH_DIR"] = str(get_runtime_subdir("whatsapp-auth"))
 
     try:

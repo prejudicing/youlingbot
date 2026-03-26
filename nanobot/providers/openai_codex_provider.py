@@ -246,6 +246,39 @@ async def _iter_sse(response: httpx.Response) -> AsyncGenerator[dict[str, Any], 
         buffer.append(line)
 
 
+def _get_nested(item: dict[str, Any], *path: str) -> Any:
+    cur: Any = item
+    for key in path:
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(key)
+    return cur
+
+
+def _extract_function_name(item: dict[str, Any]) -> str | None:
+    for candidate in (
+        item.get("name"),
+        _get_nested(item, "function", "name"),
+        _get_nested(item, "tool", "name"),
+        _get_nested(item, "action", "name"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def _extract_function_arguments(item: dict[str, Any]) -> Any:
+    for candidate in (
+        item.get("arguments"),
+        _get_nested(item, "function", "arguments"),
+        _get_nested(item, "tool", "arguments"),
+        _get_nested(item, "action", "arguments"),
+    ):
+        if candidate is not None:
+            return candidate
+    return None
+
+
 async def _consume_sse(response: httpx.Response) -> tuple[str, list[ToolCallRequest], str]:
     content = ""
     tool_calls: list[ToolCallRequest] = []
@@ -262,8 +295,8 @@ async def _consume_sse(response: httpx.Response) -> tuple[str, list[ToolCallRequ
                     continue
                 tool_call_buffers[call_id] = {
                     "id": item.get("id") or "fc_0",
-                    "name": item.get("name"),
-                    "arguments": item.get("arguments") or "",
+                    "name": _extract_function_name(item),
+                    "arguments": _extract_function_arguments(item) or "",
                 }
         elif event_type == "response.output_text.delta":
             content += event.get("delta") or ""
@@ -282,16 +315,20 @@ async def _consume_sse(response: httpx.Response) -> tuple[str, list[ToolCallRequ
                 if not call_id:
                     continue
                 buf = tool_call_buffers.get(call_id) or {}
-                args_raw = buf.get("arguments") or item.get("arguments") or "{}"
+                item_name = _extract_function_name(item)
+                args_raw = buf.get("arguments") or _extract_function_arguments(item) or "{}"
                 try:
-                    args = json.loads(args_raw)
+                    args = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
                 except Exception:
                     args = {"raw": args_raw}
+                name = buf.get("name") or item_name
+                if not name:
+                    logger.warning("Codex function_call missing name. call_id={} item={}", call_id, item)
                 tool_calls.append(
                     ToolCallRequest(
                         id=f"{call_id}|{buf.get('id') or item.get('id') or 'fc_0'}",
-                        name=buf.get("name") or item.get("name"),
-                        arguments=args,
+                        name=name,
+                        arguments=args if isinstance(args, dict) else {"raw": args},
                     )
                 )
         elif event_type == "response.completed":
